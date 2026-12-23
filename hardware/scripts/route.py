@@ -1,433 +1,606 @@
 """
-A small two-layer maze router.
+A two-layer negotiated-congestion router, in plain Python.
 
-Not a general-purpose autorouter. It knows one board, it routes point to point
-on a grid with a cost for changing layers, and it refuses to produce anything
-it cannot verify. What it will not do is quietly leave a net half-connected:
-every net either routes completely or is reported by name.
+The rev A router laid nets in order and never moved one again, so whatever was
+routed last found its way blocked: 25 of 33 nets, eight left over. This one
+follows the PathFinder idea instead. Nets may overlap at first; every overlap
+costs more on each pass, and nets keep being ripped up and re-laid until none
+overlap. It either ends with every net routed and legal or says it did not.
 
-GND is deliberately not routed. A ground pour on both layers connects it, which
-is what a person would do anyway, and it removes roughly half the connections
-from the problem.
+It knows nothing about KiCad. gen_pcb.py hands it plain geometry (millimetres)
+and gets back track segments and vias:
 
-Run through gen_pcb.py, which owns the board object.
+    problem = {
+        "size": (w, h), "radius": corner radius, "notch": (x0, y0, x1, y1),
+        "pads":  [{"net", "x", "y", "hw", "hh", "r", "top", "bottom",
+                   "drill"}],               # half width/height, corner radius
+        "keepouts": [{"kind": "rect"|"circle", "layers": "FB"|"F"|"via", ...}],
+        "nets": {name: {"width", "neck", "dive", "pins": [pad index, ...]}},
+        "fanout": [pad index, ...],         # GND pads that each need a via
+    }
+
+A net's "dive" multiplies the price of its vias, so that where two nets must
+cross, the one carrying current or audio stays on top and the other ducks.
+
+Bottom copper is the ground plane, so running there is priced at several times
+the top: the router dips below only to cross something, and comes back up.
 """
 
 import heapq
+import math
 
-import pcbnew
+G = 0.1                      # grid, mm
+# Copper to copper is 0.2. Distances are tested between grid points, and a
+# diagonal step cuts the corner by up to 0.007, so ask for that much more.
+CLR = 0.207
+EDGE = 0.5                   # copper to board edge
+HOLE_CLR = 0.3               # copper to an unplated hole
+HOLE_HOLE = 0.5              # drill edge to drill edge
+VIA_DIA, VIA_DRILL = 0.6, 0.3
+EPS = 1e-6
 
-# Grid pitch. Fine enough to thread between 0.65 mm pitch TSSOP pads, coarse
-# enough that a whole board is a few hundred thousand cells.
-STEP_MM = 0.25
-
-TRACK_WIDTH_MM = 0.2
-POWER_WIDTH_MM = 0.4          # VBAT, VBUS and the 3V3 rails carry real current
-# Must match the netclass clearance in blueaudio-puck.kicad_pro, because that
-# is what DRC enforces -- the board's own minimum is only a floor the rules may
-# not go below. Assuming the floor once produced 43 clearance violations on a
-# board the router believed was clean.
-#
-# 0.15 mm is comfortably above JLCPCB's 0.127 mm capability, and the 0.05 mm it
-# frees up per side is most of what lets the congested area route at all.
-CLEARANCE_MM = 0.15
-VIA_DIA_MM = 0.6
-VIA_DRILL_MM = 0.3
-
-# Copper-to-hole is its own DRC rule and it is stricter than copper-to-copper.
-# The router checks one clearance for everything, so drilled pads are claimed
-# slightly larger than their copper to make the generic check come out right --
-# otherwise a track runs 0.20 mm from a mounting hole that wants 0.25 mm.
-HOLE_CLEARANCE_MM = 0.25
-
-# Quantisation margin. Copper is rasterised onto a grid, so a cell is claimed
-# whenever any of it is covered; half a step of slack keeps the raster
-# conservative rather than optimistic.
-RASTER_MARGIN_MM = STEP_MM / 2.0
-
-VIA_COST = 20                 # in cells; discourages needless layer changes
-# No new via may be placed within this of an existing one or of a hole. Two
-# 0.3 mm drills one grid step apart overlap outright, and hole-to-hole is a
-# separate DRC rule that copper clearance does nothing about.
-VIA_KEEPOUT_MM = 0.9
-TURN_COST = 2                 # keeps runs straight and legible
-
-FREE = -1
-BLOCKED = -2
+BOTTOM_COST = 2.6            # price of a millimetre on the ground plane
+VIA_COST = 14.0              # in grid steps
+NECK_COST = 2.2              # price of running a power net at its neck width
 
 
-def _disc(radius_mm):
-    """Cell offsets covering a disc of this radius, for footprint checks."""
-    r = int(radius_mm / STEP_MM + 0.999)
-    out = []
-    for dy in range(-r, r + 1):
-        for dx in range(-r, r + 1):
-            if (dx * dx + dy * dy) * STEP_MM * STEP_MM <= radius_mm * radius_mm + 1e-9:
-                out.append((dx, dy))
-    return out
+def rrect_dist(px, py, pad):
+    """Distance from a point to a pad's copper edge, negative inside."""
+    r = pad["r"]
+    qx = abs(px - pad["x"]) - (pad["hw"] - r)
+    qy = abs(py - pad["y"]) - (pad["hh"] - r)
+    return (math.hypot(max(qx, 0.0), max(qy, 0.0))
+            + min(max(qx, qy), 0.0) - r)
 
 
-# A track or via is not a point. It is copper of a given width centred on the
-# cell, and it needs clearance beyond that. Checking only the cell the path
-# steps through is what let a 0.4 mm power track sit 0.15 mm from a pad, and
-# let a 0.6 mm via land on top of another net's track -- 29 clearance errors
-# and 8 shorts on a board the router believed was clean.
-_FOOTPRINT = {}
+class Router:
+    def __init__(self, problem, log=print):
+        self.p = problem
+        self.log = log
+        self.W = int(round(problem["size"][0] / G)) + 1
+        self.H = int(round(problem["size"][1] / G)) + 1
+        self.N = self.W * self.H
+        self.discs = {}
+        self.base = {}           # half width -> cells barred by the edge etc.
+        self.maps = {}           # (net, half width) -> barred cells
+        self.hist = [0.0] * (2 * self.N)
+        self.routes = {}         # key -> route
+        self.vias = {}
+        self._build_jobs()
 
+    # --- geometry ----------------------------------------------------------
 
-def footprint_for(width_mm):
-    """
-    Cells a track of this width needs to itself, clearance included.
+    def disc(self, radius):
+        key = round(radius, 4)
+        if key not in self.discs:
+            n = int(radius / G) + 1
+            self.discs[key] = [dx + dy * self.W
+                               for dy in range(-n, n + 1) for dx in range(-n, n + 1)
+                               if math.hypot(dx, dy) * G < radius - EPS]
+        return self.discs[key]
 
-    The grid stores *copper only* -- pad bodies and laid track. Clearance lives
-    here, in the check, and nowhere else. An earlier version also grew a
-    clearance halo around every pad and then ran this check on top of it, which
-    demanded clearance twice and made escaping a 0.65 mm pitch TSSOP
-    impossible: sixteen nets failed for a reason that was arithmetic, not
-    congestion.
-    """
-    key = round(width_mm, 3)
-    if key not in _FOOTPRINT:
-        _FOOTPRINT[key] = _disc(width_mm / 2.0 + CLEARANCE_MM + RASTER_MARGIN_MM)
-    return _FOOTPRINT[key]
+    def _edge_dist(self, x, y):
+        w, h = self.p["size"]
+        r = self.p["radius"]
+        qx, qy = abs(x - w / 2) - (w / 2 - r), abs(y - h / 2) - (h / 2 - r)
+        d = -(math.hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r)
+        if self.p.get("notch"):
+            x0, y0, x1, y1 = self.p["notch"]
+            dx = max(x0 - x, x - x1, 0)
+            dy = max(y0 - y, y - y1, 0)
+            d = min(d, math.hypot(dx, dy))
+        return d
 
-
-VIA_FOOTPRINT = None      # built lazily; needs VIA_DIA_MM below
-
-POWER_NETS = {"VBAT", "VBUS", "+3V3", "+3V3A"}
-
-
-class Grid:
-    def __init__(self, width_mm, height_mm, margin_mm=0.6):
-        self.nx = int(width_mm / STEP_MM) + 1
-        self.ny = int(height_mm / STEP_MM) + 1
-        self.layers = [pcbnew.F_Cu, pcbnew.B_Cu]
-        # cells[layer_index][y * nx + x]
-        self.cells = [[FREE] * (self.nx * self.ny) for _ in self.layers]
-        # Cells where a layer change is not allowed, for hole spacing.
-        self.via_block = set()
-
-        edge = int(margin_mm / STEP_MM)
-        for li in range(len(self.layers)):
-            for y in range(self.ny):
-                for x in range(self.nx):
-                    if (x < edge or y < edge or x >= self.nx - edge
-                            or y >= self.ny - edge):
-                        self.cells[li][y * self.nx + x] = BLOCKED
-
-    def to_cell(self, x_mm, y_mm):
-        return int(round(x_mm / STEP_MM)), int(round(y_mm / STEP_MM))
-
-    def to_mm(self, cx, cy):
-        return cx * STEP_MM, cy * STEP_MM
-
-    def inside(self, cx, cy):
-        return 0 <= cx < self.nx and 0 <= cy < self.ny
-
-    def get(self, li, cx, cy):
-        return self.cells[li][cy * self.nx + cx]
-
-    def block_vias_near(self, x_mm, y_mm, radius_mm=VIA_KEEPOUT_MM):
-        r = int(radius_mm / STEP_MM) + 1
-        ox, oy = self.to_cell(x_mm, y_mm)
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                if dx * dx + dy * dy <= r * r:
-                    self.via_block.add((ox + dx, oy + dy))
-
-    def claim_box(self, li, x0, y0, x1, y1, netcode, grow=0.0, bodies=False):
-        """
-        Mark a rectangle in millimetres.
-
-        Two passes, and the order is the whole point. Pass one claims the pad
-        bodies exactly. Pass two grows a clearance halo around them, but only
-        into cells that are still free.
-
-        Doing it in one pass with the halo included was the first attempt, and
-        on a 0.65 mm pitch TSSOP the halos of neighbouring pads swallowed the
-        pads themselves -- every cell around the part, including each pad
-        centre, came out BLOCKED, and eleven nets were unroutable for a reason
-        that looked like congestion and was actually bookkeeping.
-        """
-        cx0, cy0 = self.to_cell(x0 - grow, y0 - grow)
-        cx1, cy1 = self.to_cell(x1 + grow, y1 + grow)
-        for cy in range(max(cy0, 0), min(cy1 + 1, self.ny)):
-            for cx in range(max(cx0, 0), min(cx1 + 1, self.nx)):
-                i = cy * self.nx + cx
-                cur = self.cells[li][i]
-                if bodies:
-                    if cur == FREE or cur == netcode:
-                        self.cells[li][i] = netcode
-                    else:
-                        self.cells[li][i] = BLOCKED
-                elif cur == FREE:
-                    self.cells[li][i] = netcode
-                elif cur != netcode and cur != BLOCKED:
-                    # Halo of one net over the halo of another: no through route,
-                    # but leave any pad body underneath alone.
-                    pass
-
-    def claim_segment(self, li, x0, y0, x1, y1, netcode, width_mm):
-        """Claim the copper the track occupies. Clearance is the checker's job."""
-        half = width_mm / 2.0 + RASTER_MARGIN_MM
-        lo_x, hi_x = sorted((x0, x1))
-        lo_y, hi_y = sorted((y0, y1))
-        cx0, cy0 = self.to_cell(lo_x - half, lo_y - half)
-        cx1, cy1 = self.to_cell(hi_x + half, hi_y + half)
-        for cy in range(max(cy0, 0), min(cy1 + 1, self.ny)):
-            for cx in range(max(cx0, 0), min(cx1 + 1, self.nx)):
-                i = cy * self.nx + cx
-                if self.cells[li][i] == FREE:
-                    self.cells[li][i] = netcode
-
-
-def pad_layers(pad):
-    """Which of our two routing layers a pad occupies."""
-    out = []
-    for li, layer in enumerate((pcbnew.F_Cu, pcbnew.B_Cu)):
-        if pad.IsOnLayer(layer):
-            out.append(li)
-    return out or [0]
-
-
-def build_grid(board, width_mm, height_mm):
-    grid = Grid(width_mm, height_mm)
-
-    pads = []
-    for fp in board.GetFootprints():
-        for pad in fp.Pads():
-            box = pad.GetBoundingBox()
-            layers = pad_layers(pad)
-            if pad.GetAttribute() in (pcbnew.PAD_ATTRIB_PTH, pcbnew.PAD_ATTRIB_NPTH):
-                layers = [0, 1]          # a hole obstructs every layer
-            net = pad.GetNetCode()
-            # Drilled pads get the difference between hole clearance and
-            # copper clearance added to their footprint.
-            grow = (HOLE_CLEARANCE_MM - CLEARANCE_MM) if pad.HasHole() else 0.0
-            pads.append((
-                pcbnew.ToMM(box.GetLeft()) - grow, pcbnew.ToMM(box.GetTop()) - grow,
-                pcbnew.ToMM(box.GetRight()) + grow, pcbnew.ToMM(box.GetBottom()) + grow,
-                layers, net if net > 0 else BLOCKED))
-
-    for x0, y0, x1, y1, layers, code in pads:          # copper only
-        for li in layers:
-            grid.claim_box(li, x0, y0, x1, y1, code, grow=0.0, bodies=True)
-    # Vias may not be dropped on top of, or hard against, a drilled pad.
-    for fp in board.GetFootprints():
-        for pad in fp.Pads():
-            if pad.HasHole():
-                pos = pad.GetPosition()
-                grid.block_vias_near(pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y),
-                                     VIA_KEEPOUT_MM + 0.6)
-    return grid
-
-
-def _neighbours(grid, li, cx, cy):
-    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-        nx_, ny_ = cx + dx, cy + dy
-        if grid.inside(nx_, ny_):
-            yield li, nx_, ny_, (dx, dy), 1
-    yield 1 - li, cx, cy, None, VIA_COST      # change layer in place
-
-
-def _passable(grid, li, cx, cy, netcode, offsets):
-    """Every cell the copper would cover must be free, or already ours."""
-    for dx, dy in offsets:
-        x, y = cx + dx, cy + dy
-        if not grid.inside(x, y):
-            return False
-        v = grid.get(li, x, y)
-        if v != FREE and v != netcode:
-            return False
-    return True
-
-
-def _via_placeable(grid, cx, cy, netcode):
-    """A via pierces both layers, so both must be clear of other nets."""
-    global VIA_FOOTPRINT
-    if VIA_FOOTPRINT is None:
-        VIA_FOOTPRINT = _disc(VIA_DIA_MM / 2.0 + CLEARANCE_MM + RASTER_MARGIN_MM)
-    if (cx, cy) in grid.via_block:
-        return False
-    for li in (0, 1):
-        if not _passable(grid, li, cx, cy, netcode, VIA_FOOTPRINT):
-            return False
-    return True
-
-
-def route_net(grid, netcode, targets, width_mm=TRACK_WIDTH_MM):
-    """
-    Connect every pad of one net.
-
-    targets is [(layer_index, cx, cy)] -- the pads. The first becomes the seed
-    and the rest are drawn in one at a time, always by the cheapest path from
-    whatever is already connected. Returns a list of paths, or None if any pad
-    could not be reached.
-    """
-    connected = {targets[0]}
-    remaining = list(targets[1:])
-    paths = []
-    offsets = footprint_for(width_mm)
-
-    while remaining:
-        # Multi-source A*: start from everything already joined up.
-        best = None
-        goal_set = set(remaining)
-
-        dist = {}
-        prev = {}
-        heap = []
-        for src in connected:
-            dist[src] = 0
-            heapq.heappush(heap, (0, src, None))
-
-        while heap:
-            cost, node, came_dir = heapq.heappop(heap)
-            if cost > dist.get(node, 1 << 30):
-                continue
-            if node in goal_set:
-                best = node
-                break
-            li, cx, cy = node
-            for nli, nxc, nyc, ndir, step in _neighbours(grid, li, cx, cy):
-                nxt = (nli, nxc, nyc)
-                if ndir is None:
-                    # A layer change: check the whole via, on both layers.
-                    if not _via_placeable(grid, cx, cy, netcode):
-                        continue
-                elif not _passable(grid, nli, nxc, nyc, netcode, offsets):
+    def base_map(self, half, via=False):
+        """Cells barred for copper of this half width whatever the net."""
+        key = (half, via)
+        if key in self.base:
+            return self.base[key]
+        W, H, N = self.W, self.H, self.N
+        out = bytearray(2 * N)
+        reach = int((EDGE + half + self.p["radius"]) / G) + 1
+        notch = self.p.get("notch") or (0, 0, 0, 0)
+        for y in range(H):
+            inner = reach <= y < H - reach
+            for x in range(W):
+                if (inner and reach <= x < W - reach
+                        and x * G > notch[2] + EDGE + half):
                     continue
-                extra = TURN_COST if (ndir and came_dir and ndir != came_dir) else 0
-                ncost = cost + step + extra
-                if ncost < dist.get(nxt, 1 << 30):
-                    dist[nxt] = ncost
-                    prev[nxt] = (node, ndir)
-                    heapq.heappush(heap, (ncost, nxt, ndir))
-
-        if best is None:
-            return None
-
-        # Walk back to whichever source this path came from.
-        path = [best]
-        node = best
-        while node in prev:
-            node = prev[node][0]
-            path.append(node)
-        path.reverse()
-        paths.append(path)
-
-        for node in path:
-            connected.add(node)
-        remaining.remove(best)
-
-    return paths
-
-
-def path_to_tracks(board, path, netcode, width_mm, grid):
-    """Turn a cell path into tracks and vias, merging collinear runs."""
-    made = []
-    run = [path[0]]
-
-    def flush(run):
-        if len(run) < 2:
-            return
-        li = run[0][0]
-        x0, y0 = grid.to_mm(run[0][1], run[0][2])
-        x1, y1 = grid.to_mm(run[-1][1], run[-1][2])
-        track = pcbnew.PCB_TRACK(board)
-        track.SetStart(pcbnew.VECTOR2I(pcbnew.FromMM(x0), pcbnew.FromMM(y0)))
-        track.SetEnd(pcbnew.VECTOR2I(pcbnew.FromMM(x1), pcbnew.FromMM(y1)))
-        track.SetWidth(pcbnew.FromMM(width_mm))
-        track.SetLayer(grid.layers[li])
-        track.SetNetCode(netcode)
-        board.Add(track)
-        made.append(track)
-        grid.claim_segment(li, x0, y0, x1, y1, netcode, width_mm)
-
-    for prev_node, node in zip(path, path[1:]):
-        if node[0] != prev_node[0]:
-            # Layer change: close the run, drop a via, start again.
-            flush(run)
-            x, y = grid.to_mm(node[1], node[2])
-            via = pcbnew.PCB_VIA(board)
-            via.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)))
-            via.SetWidth(pcbnew.FromMM(VIA_DIA_MM))
-            via.SetDrill(pcbnew.FromMM(VIA_DRILL_MM))
-            via.SetNetCode(netcode)
-            board.Add(via)
-            made.append(via)
-            for li in (0, 1):
-                grid.claim_box(li, x, y, x, y, netcode,
-                               grow=VIA_DIA_MM / 2.0 + RASTER_MARGIN_MM)
-            grid.block_vias_near(x, y)
-            run = [node]
-            continue
-
-        same_dir = (len(run) >= 2 and
-                    (node[1] - prev_node[1], node[2] - prev_node[2]) ==
-                    (run[-1][1] - run[-2][1], run[-1][2] - run[-2][2]))
-        run.append(node)
-        if not same_dir and len(run) > 2:
-            corner = run[-1]
-            flush(run[:-1])
-            run = [run[-2], corner]
-
-    flush(run)
-    return made
-
-
-def route_board(board, width_mm, height_mm, skip_nets=("GND",)):
-    """
-    Route everything except the pours.
-
-    Returns (routed_net_names, failed_net_names). Failure is reported, never
-    hidden: a board with three unrouted nets is a board with three unrouted
-    nets, and calling it finished would be a lie a fab bill makes expensive.
-    """
-    grid = build_grid(board, width_mm, height_mm)
-
-    by_net = {}
-    for fp in board.GetFootprints():
-        for pad in fp.Pads():
-            code = pad.GetNetCode()
-            if code <= 0:
+                if self._edge_dist(x * G, y * G) < EDGE + half - EPS:
+                    out[y * W + x] = out[N + y * W + x] = 1
+        for k in self.p["keepouts"]:
+            layers = k["layers"]
+            if layers == "via" and not via:
                 continue
-            name = pad.GetNetname()
-            if name in skip_nets:
+            offs = {"F": (0,), "FB": (0, N), "via": (0, N)}[layers]
+            grow = 0.0 if layers == "via" else half
+            if k["kind"] == "circle":
+                x0, x1 = k["x"] - k["r"] - grow, k["x"] + k["r"] + grow
+                y0, y1 = k["y"] - k["r"] - grow, k["y"] + k["r"] + grow
+            else:
+                x0, y0, x1, y1 = k["box"]
+                x0, y0, x1, y1 = x0 - grow, y0 - grow, x1 + grow, y1 + grow
+            for iy in range(max(0, int(y0 / G)), min(H, int(y1 / G) + 2)):
+                for ix in range(max(0, int(x0 / G)), min(W, int(x1 / G) + 2)):
+                    px, py = ix * G, iy * G
+                    if k["kind"] == "circle":
+                        if math.hypot(px - k["x"], py - k["y"]) >= k["r"] + grow - EPS:
+                            continue
+                    elif not (x0 + EPS < px < x1 - EPS and y0 + EPS < py < y1 - EPS):
+                        continue
+                    for o in offs:
+                        out[o + iy * W + ix] = 1
+        self.base[key] = out
+        return out
+
+    def _stamp_pad(self, grid, pad, reach, offs):
+        W, H = self.W, self.H
+        x0 = max(0, int((pad["x"] - pad["hw"] - reach) / G))
+        x1 = min(W - 1, int((pad["x"] + pad["hw"] + reach) / G) + 1)
+        y0 = max(0, int((pad["y"] - pad["hh"] - reach) / G))
+        y1 = min(H - 1, int((pad["y"] + pad["hh"] + reach) / G) + 1)
+        for iy in range(y0, y1 + 1):
+            for ix in range(x0, x1 + 1):
+                if rrect_dist(ix * G, iy * G, pad) < reach - EPS:
+                    for o in offs:
+                        grid[o + iy * W + ix] = 1
+
+    def static_map(self, net, half):
+        """Cells where a track of this half width would touch foreign copper."""
+        if (net, half) in self.maps:
+            return self.maps[net, half]
+        out = self.maps[net, half] = bytearray(self.base_map(half))
+        N = self.N
+        for pad in self.p["pads"]:
+            if pad["net"] == net and net is not None:
                 continue
-            pos = pad.GetPosition()
-            x, y = pcbnew.ToMM(pos.x), pcbnew.ToMM(pos.y)
-            cx, cy = grid.to_cell(x, y)
-            for li in pad_layers(pad):
-                by_net.setdefault((code, name), []).append((li, cx, cy))
+            offs = ([0] if pad["top"] else []) + ([N] if pad["bottom"] else [])
+            clr = HOLE_CLR if pad["npth"] else CLR
+            self._stamp_pad(out, pad, half + clr, offs)
+        return out
 
-    # Power rails first, then short nets.
-    #
-    # Sorting purely by length put the power nets last, because they span the
-    # whole board -- and by the time their turn came, the space they needed was
-    # full of signal traces. They are also the widest, so they need the most
-    # room and have the fewest places to put it. Wide-and-constrained goes
-    # first; among the rest, short before long, because short nets have the
-    # fewest choices and letting them go last is how a router corners itself.
-    def order(item):
-        (_code, name), pads = item
-        xs = [p[1] for p in pads]
-        ys = [p[2] for p in pads]
-        span = (max(xs) - min(xs)) + (max(ys) - min(ys))
-        return (0 if name in POWER_NETS else 1, span)
+    def via_map(self, net):
+        """Cells where a via of this net may not sit (one layer's worth)."""
+        if (net, "via") in self.maps:
+            return self.maps[net, "via"]
+        both = self.base_map(VIA_DIA / 2, via=True)
+        N = self.N
+        out = self.maps[net, "via"] = bytearray(a | b for a, b in zip(both[:N], both[N:]))
+        for pad in self.p["pads"]:
+            clr = HOLE_CLR if pad["npth"] else CLR
+            if pad["net"] == net and net is not None:
+                # Same net: keep solder on the pad, not down the hole.
+                clr = 0.1
+            self._stamp_pad(out, pad, VIA_DIA / 2 + clr, [0])
+            if pad["drill"]:
+                hole = dict(pad, hw=pad["drill"][0] / 2, hh=pad["drill"][1] / 2)
+                hole["r"] = min(hole["hw"], hole["hh"])
+                self._stamp_pad(out, hole, VIA_DRILL / 2 + HOLE_HOLE, [0])
+        return out
 
-    routed, failed = [], []
-    for (code, name), pads in sorted(by_net.items(), key=order):
-        uniq = sorted(set(pads))
-        if len(uniq) < 2:
-            continue
-        width = POWER_WIDTH_MM if name in POWER_NETS else TRACK_WIDTH_MM
-        paths = route_net(grid, code, uniq, width)
-        if paths is None:
-            failed.append(name)
-            continue
+    # --- jobs --------------------------------------------------------------
+
+    def _build_jobs(self):
+        self.jobs = {}
+        pads = self.p["pads"]
+        for name, spec in self.p["nets"].items():
+            self.jobs[name] = {"net": name, "pins": list(spec["pins"]),
+                               "wide": spec["width"] / 2, "neck": spec["neck"] / 2,
+                               "fanout": False,
+                               "dive": VIA_COST * spec.get("dive", 1.0)}
+        for i in self.p["fanout"]:
+            self.jobs["GND#%d" % i] = {"net": pads[i]["net"], "pins": [i],
+                                       "wide": self.p.get("gnd_width", 0.4) / 2,
+                                       "neck": 0.1, "fanout": True, "dive": VIA_COST}
+        for key, job in self.jobs.items():
+            small = min(min(pads[i]["hw"], pads[i]["hh"]) for i in job["pins"])
+            job["neck"] = min(job["neck"], max(0.1, math.floor(small * 20) / 20))
+            job["wide"] = max(job["wide"], job["neck"])
+            job["blkN"] = self.static_map(job["net"], job["neck"])
+            job["blkW"] = (job["blkN"] if job["wide"] == job["neck"]
+                           else self.static_map(job["net"], job["wide"]))
+            job["via"] = self.via_map(job["net"])
+            job["cells"] = {i: self._pad_cells(pads[i], job) for i in job["pins"]}
+
+    def _pad_cells(self, pad, job):
+        """Grid cells well inside a pad, nearest its centre first."""
+        W, N = self.W, self.N
+        found = []
+        n = int(max(pad["hw"], pad["hh"]) / G) + 1
+        cx, cy = int(round(pad["x"] / G)), int(round(pad["y"] / G))
+        for iy in range(cy - n, cy + n + 1):
+            for ix in range(cx - n, cx + n + 1):
+                d = rrect_dist(ix * G, iy * G, pad)
+                if d > -0.045:
+                    continue
+                c = iy * W + ix
+                off = math.hypot(ix * G - pad["x"], iy * G - pad["y"])
+                if pad["top"] and not job["blkN"][c]:
+                    found.append((off, c))
+                if pad["bottom"] and not job["blkN"][N + c]:
+                    found.append((off, N + c))
+        if not found:
+            raise SystemExit("no way onto pad %s at %.2f, %.2f"
+                             % (pad["net"], pad["x"], pad["y"]))
+        found.sort()
+        best = found[0][0]
+        # Land near the centre: a track that only clips a pad's corner is weak.
+        return [c for off, c in found if off <= best + 0.16]
+
+    # --- occupancy ---------------------------------------------------------
+
+    def _halo(self, route, half):
+        """
+        Cells where copper of this half width would hit the given route. Worked
+        out once per route and width, since every other net asks.
+        """
+        halo = route["halo"].get(half)
+        if halo is None:
+            N = self.N
+            halo = set()
+            for h, cells in route["cells"].items():
+                disc = self.disc(h + half + CLR)
+                halo.update([c + d for c in cells for d in disc])
+            disc = self.disc(VIA_DIA / 2 + half + CLR)
+            for v in route["vias"]:
+                for d in disc:
+                    halo.add(v + d)
+                    halo.add(v + d + N)
+            route["halo"][half] = halo
+        return halo
+
+    def _via_halo(self, route, same_net):
+        """As _halo(), for a via: either layer counts, and so does the hole."""
+        name = "same" if same_net else "via"
+        halo = route["halo"].get(name)
+        if halo is None:
+            N = self.N
+            halo = set() if same_net else {c % N for c in self._halo(route, VIA_DIA / 2)}
+            disc = self.disc(VIA_DRILL + HOLE_HOLE)
+            halo.update([v + d for v in route["vias"] for d in disc])
+            route["halo"][name] = halo
+        return halo
+
+    def occupancy(self, key, half):
+        """How many other nets bar each cell for copper of this half width."""
+        net = self.jobs[key]["net"]
+        occ = {}
+        for other, route in self.routes.items():
+            if other != key and self.jobs[other]["net"] != net:
+                for c in self._halo(route, half):
+                    occ[c] = occ.get(c, 0) + 1
+        return occ
+
+    def via_occupancy(self, key):
+        net = self.jobs[key]["net"]
+        occ = {}
+        for other, route in self.routes.items():
+            if other != key:
+                for c in self._via_halo(route, self.jobs[other]["net"] == net):
+                    occ[c] = occ.get(c, 0) + 1
+        return occ
+
+    # --- search ------------------------------------------------------------
+
+    def _search(self, job, sources, targets, occN, occW, occV, penalty, own_vias):
+        """
+        A* over both layers. sources: {cell: 0}. targets: set of cells, or None
+        for a fanout, which may stop at any legal via.
+        """
+        W, N = self.W, self.N
+        blkN, blkW, viab, hist = job["blkN"], job["blkW"], job["via"], self.hist
+        root2 = math.sqrt(2.0)
+        steps = ((1, 1.0), (-1, 1.0), (W, 1.0), (-W, 1.0),
+                 (W + 1, root2), (W - 1, root2), (-W + 1, root2), (-W - 1, root2))
+        if targets:
+            xs = [(c % N) % W for c in targets]
+            ys = [(c % N) // W for c in targets]
+            tx0, tx1, ty0, ty1 = min(xs), max(xs), min(ys), max(ys)
+
+            def heur(c):
+                c %= N
+                x, y = c % W, c // W
+                dx = tx0 - x if x < tx0 else (x - tx1 if x > tx1 else 0)
+                dy = ty0 - y if y < ty0 else (y - ty1 if y > ty1 else 0)
+                return (dx + dy - 0.5858 * min(dx, dy)) * 1.001
+        else:
+            def heur(_c):
+                return 0.0
+
+        dist, came, heap, done = {}, {}, [], set()
+        for c in sources:
+            dist[c] = 0.0
+            heapq.heappush(heap, (heur(c), c))
+        while heap:
+            _f, c = heapq.heappop(heap)
+            if c in done:
+                continue
+            done.add(c)
+            if targets is not None:
+                if c in targets:
+                    return self._trace(came, c)
+            elif c >= N:
+                return self._trace(came, c)
+            g = dist[c]
+            layer = 1.0 if c < N else BOTTOM_COST
+            for d, length in steps:
+                n = c + d
+                if blkN[n] or n in done:
+                    continue
+                price = layer + hist[n]
+                over = occW.get(n, 0)
+                if blkW[n] or over:
+                    price *= NECK_COST
+                    over = occN.get(n, 0)
+                ng = g + length * (price + over * penalty)
+                if ng < dist.get(n, 1e18):
+                    dist[n] = ng
+                    came[n] = c
+                    heapq.heappush(heap, (ng + heur(n), n))
+            flat = c % N
+            if not viab[flat]:
+                n = c + N if c < N else c - N
+                if n not in done and not blkN[n]:
+                    crowd = occV.get(flat, 0)
+                    # Holes of the same net still need their spacing.
+                    if any(self._near(flat, v) for v in own_vias):
+                        continue
+                    ng = g + job["dive"] + (crowd * penalty * 6) + hist[flat] * 4
+                    if ng < dist.get(n, 1e18):
+                        dist[n] = ng
+                        came[n] = c
+                        heapq.heappush(heap, (ng + heur(n), n))
+        return None
+
+    def _near(self, a, b):
+        W = self.W
+        d = math.hypot(a % W - b % W, a // W - b // W) * G
+        return 0 < d < VIA_DRILL + HOLE_HOLE - EPS
+
+    @staticmethod
+    def _trace(came, c):
+        path = [c]
+        while c in came:
+            c = came[c]
+            path.append(c)
+        return path[::-1]
+
+    def route_net(self, key, penalty):
+        job = self.jobs[key]
+        self.routes.pop(key, None)
+        occN = self.occupancy(key, job["neck"])
+        occW = occN if job["wide"] == job["neck"] else self.occupancy(key, job["wide"])
+        occV = self.via_occupancy(key)
+        N, W = self.N, self.W
+        paths, vias = [], set()
+
+        if job["fanout"]:
+            path = self._search(job, dict.fromkeys(job["cells"][job["pins"][0]], 0),
+                                None, occN, occW, occV, penalty, ())
+            if path is None:
+                raise SystemExit("no room for a ground via near %s" % key)
+            paths = [path[:-1]]          # the last step is the via itself
+            vias = {path[-1] % N}
+        else:
+            pads = self.p["pads"]
+            left = list(job["pins"])
+            first = left.pop(0)
+            tree = set(job["cells"][first])
+            joined = [first]
+            while left:
+                def gap(i):
+                    return min(math.hypot(pads[i]["x"] - pads[j]["x"],
+                                          pads[i]["y"] - pads[j]["y"]) for j in joined)
+                nxt = min(left, key=gap)
+                left.remove(nxt)
+                path = self._search(job, dict.fromkeys(tree, 0),
+                                    set(job["cells"][nxt]), occN, occW, occV,
+                                    penalty, vias)
+                if path is None:
+                    raise SystemExit("%s cannot reach pad %d at all" % (key, nxt))
+                for a, b in zip(path, path[1:]):
+                    if abs(a - b) == N:
+                        vias.add(a % N)
+                paths.append(path)
+                tree.update(path)
+                tree.update(job["cells"][nxt])
+                joined.append(nxt)
+        self._store(key, paths, vias, occW)
+
+    def _store(self, key, paths, vias, occW):
+        """Give each step the wide width where it fits, else the neck."""
+        job, N = self.jobs[key], self.N
+        cells, segs = {}, []
+        blkW = job["blkW"]
         for path in paths:
-            path_to_tracks(board, path, code, width, grid)
-        routed.append(name)
+            for a, b in zip(path, path[1:]):
+                if abs(a - b) == N:
+                    continue
+                fits = not (blkW[a] or blkW[b] or occW.get(a) or occW.get(b))
+                half = job["wide"] if fits else job["neck"]
+                segs.append((a, b, half))
+                cells.setdefault(half, set()).update((a, b))
+            if len(path) == 1:
+                cells.setdefault(job["neck"], set()).add(path[0])
+        self.routes[key] = {"cells": cells, "vias": vias, "segs": segs,
+                            "paths": paths, "halo": {}}
 
-    return routed, failed
+    def conflicts(self, key):
+        """Cells of this route that overlap another net's."""
+        job, route = self.jobs[key], self.routes[key]
+        net, bad = job["net"], set()
+        for other, rival in self.routes.items():
+            if other == key:
+                continue
+            same = self.jobs[other]["net"] == net
+            if not same:
+                for half, cells in route["cells"].items():
+                    bad.update(cells & self._halo(rival, half))
+            if route["vias"]:
+                bad.update(route["vias"] & self._via_halo(rival, same))
+        return bad
+
+    def solve(self, passes=40):
+        order = sorted(self.jobs, key=lambda k: (self.jobs[k]["fanout"],
+                                                 -self.p["nets"].get(k, {}).get("priority", 0),
+                                                 self._span(k)))
+        penalty = 0.6
+        todo = list(order)
+        for n in range(passes):
+            for key in todo:
+                self.route_net(key, penalty)
+            todo = []
+            crowded = 0
+            for key in order:
+                bad = self.conflicts(key)
+                if bad:
+                    todo.append(key)
+                    crowded += len(bad)
+                    for c in bad:
+                        self.hist[c] += 0.4
+            self.log("  pass %2d: %d of %d nets still overlap (%d cells)%s"
+                     % (n + 1, len(todo), len(order), crowded,
+                        "  " + " ".join(todo) if 0 < len(todo) < 9 else ""))
+            if not todo:
+                break
+            penalty = min(penalty * 1.5, 60.0)
+        if todo:
+            raise SystemExit("not routed: %s" % ", ".join(todo))
+        self.straighten()
+        for key in order:
+            if self.conflicts(key):
+                raise SystemExit("straightening broke %s" % key)
+
+    def _span(self, key):
+        pads = [self.p["pads"][i] for i in self.jobs[key]["pins"]]
+        return (max(p["x"] for p in pads) - min(p["x"] for p in pads)
+                + max(p["y"] for p in pads) - min(p["y"] for p in pads))
+
+    # --- tidying -----------------------------------------------------------
+
+    def _line(self, a, b, diagonal_first):
+        """Cells of the two-leg 45-degree path from a to b."""
+        W = self.W
+        x, y, x1, y1 = a % W, a // W, b % W, b // W
+        dx, dy = x1 - x, y1 - y
+        sx, sy = (dx > 0) - (dx < 0), (dy > 0) - (dy < 0)
+        diag, rest = min(abs(dx), abs(dy)), abs(abs(dx) - abs(dy))
+        d = sy * W + sx
+        s = sx if abs(dx) > abs(dy) else sy * W
+        legs = [(d, diag), (s, rest)]
+        if not diagonal_first:
+            legs.reverse()
+        out = [a]
+        for step, count in legs:
+            for _ in range(count):
+                out.append(out[-1] + step)
+        return out
+
+    def straighten(self):
+        """Replace staircases with the longest clean 45-degree runs that fit."""
+        N = self.N
+        for _ in range(2):
+            for key, job in self.jobs.items():
+                route = self.routes[key]
+                occN = self.occupancy(key, job["neck"])
+                occW = (occN if job["wide"] == job["neck"]
+                        else self.occupancy(key, job["wide"]))
+                blkN, blkW = job["blkN"], job["blkW"]
+                # Points where another branch or a via joins must stay put.
+                ends = set(v for v in route["vias"]) | set(v + N for v in route["vias"])
+                seen = {}
+                for path in route["paths"]:
+                    for c in (path[0], path[-1]):
+                        ends.add(c)
+                    for c in set(path):
+                        seen[c] = seen.get(c, 0) + 1
+                ends.update(c for c, n in seen.items() if n > 1)
+
+                def wide_ok(c):
+                    return not (blkW[c] or occW.get(c))
+
+                new_paths = []
+                for path in route["paths"]:
+                    out = [path[0]]
+                    start = 0
+                    stops = [i for i, c in enumerate(path) if c in ends and i]
+                    for stop in stops:
+                        run = path[start:stop + 1]
+                        start = stop
+                        if len(run) == 2 and abs(run[0] - run[1]) == N:
+                            out.append(run[1])
+                            continue
+                        i = 0
+                        while i < len(run) - 1:
+                            j = len(run) - 1
+                            piece = None
+                            while j > i + 1:
+                                want = all(wide_ok(c) for c in run[i:j + 1])
+                                lay = N if run[i] >= N else 0
+                                for first in (True, False):
+                                    cand = [lay + c for c in
+                                            self._line(run[i] - lay, run[j] - lay, first)]
+                                    if all(not blkN[c] and not occN.get(c)
+                                           and (not want or wide_ok(c)) for c in cand):
+                                        piece = cand
+                                        break
+                                if piece:
+                                    break
+                                j -= 1 if j - i < 12 else max(1, (j - i) // 12)
+                            if piece is None:
+                                j = i + 1
+                                piece = [run[i], run[j]]
+                            out.extend(piece[1:])
+                            i = j
+                    new_paths.append(out)
+                self._store(key, new_paths, route["vias"], occW)
+
+    # --- output ------------------------------------------------------------
+
+    def result(self):
+        """Merged segments and vias, in millimetres."""
+        W, N = self.W, self.N
+        tracks, vias = [], []
+        for key in self.jobs:
+            net, route = self.jobs[key]["net"], self.routes[key]
+            merged, last = [], None
+            for a, b, half in route["segs"]:
+                if last and last[1] == a and last[2] == half and last[3] == b - a:
+                    last[1] = b
+                else:
+                    last = [a, b, half, b - a]
+                    merged.append(last)
+            for a, b, half, _d in merged:
+                lay = "B" if a >= N else "F"
+                a, b = a % N, b % N
+                tracks.append([net, lay, round(2 * half, 3),
+                               round(a % W * G, 3), round(a // W * G, 3),
+                               round(b % W * G, 3), round(b // W * G, 3)])
+            for v in sorted(route["vias"]):
+                vias.append([net, round(v % W * G, 3), round(v // W * G, 3)])
+        return {"tracks": tracks, "vias": vias}
+
+    def stitch(self, net, spots, spacing):
+        """Extra ground vias at legal spots, no two closer than spacing."""
+        W = self.W
+        self.jobs["stitch"] = {"net": net}
+        self.routes["stitch"] = {"cells": {}, "vias": set(),
+                                 "segs": [], "paths": [], "halo": {}}
+        occ = self.via_occupancy("stitch")
+        bar = self.via_map(net)
+        placed = [v for r in self.routes.values() for v in r["vias"]
+                  ] if spacing else []
+        gnd = [v for k, r in self.routes.items() if self.jobs[k]["net"] == net
+               for v in r["vias"]]
+        added = []
+        for x, y, near in spots:
+            c = int(round(y / G)) * W + int(round(x / G))
+            if bar[c] or occ.get(c):
+                continue
+            gap = near or spacing
+            if any(math.hypot(c % W - v % W, c // W - v // W) * G < gap
+                   for v in gnd + added):
+                continue
+            added.append(c)
+        self.routes["stitch"]["vias"] = set(added)
+        return [[net, round(v % W * G, 3), round(v // W * G, 3)] for v in added]
