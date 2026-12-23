@@ -246,8 +246,8 @@ flowchart LR
 
 A KiCad schematic and board for phases 1 and 2 combined live in
 [../hardware/](../hardware/): ESP32-WROOM-32U, PCM5102A, MCP73831 charging and
-the two separate 3V3 rails this page argues for. It is **unrouted and
-unfabricated**, and it departs from this page in two places -- LDOs instead of
+the two separate 3V3 rails this page argues for. It is **routed but
+not yet fabricated**, and it departs from this page in two places -- LDOs instead of
 the buck-boost, and no headphone amplifier -- both explained in
 [../hardware/README.md](../hardware/README.md).
 

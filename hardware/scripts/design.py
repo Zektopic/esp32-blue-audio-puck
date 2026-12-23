@@ -1,5 +1,5 @@
 """
-BlueAudio Puck carrier board, revision A -- the single source of truth.
+BlueAudio Puck carrier board, revision A2 -- the single source of truth.
 
 The schematic and the PCB are both generated from this file. That is the whole
 point: two files authored independently will disagree about connectivity, and
@@ -35,8 +35,10 @@ Design intent, and where it departs from docs/hardware.md:
          1   0    off     ON      IO0 low  -> bootloader
          0   1    ON      off     EN  low  -> reset
 
-    No base resistors, matching the NodeMCU/devkit reference this copies. SW3
-    is still fitted as the manual fallback.
+    R10 and R11 are the 10k base resistors Espressif's own DevKitC fits. Rev A
+    left them out, which put a bare base-emitter junction across DTR and RTS:
+    whenever the two lines differ, the adapter drives straight into a diode
+    with nothing limiting the current. SW4 and SW5 remain the manual fallback.
   * Three user buttons on GPIO 32/33/27, matching the firmware: BT1 taps for
     next and holds for volume up, BT2 taps for play/pause and holds for
     pairing, BT3 taps for previous and holds for volume down. All active low
@@ -46,6 +48,10 @@ Design intent, and where it departs from docs/hardware.md:
     suggests 27 for an external status LED, which would collide with BT3 on a
     breadboard -- on this board the only LED is D1, the charge indicator on
     CHG_STAT, so the pin is unambiguously BT3.
+  * Both regulators have their enable pin on VBAT. Rev A tied each enable to
+    its own output, so neither could ever start: the output waits for the
+    enable, and the enable waits for the output. Both datasheets say to tie it
+    to the input when shutdown is unused.
   * JP1 sits in series with I2S data on GPIO 2. That pin is a boot strapping
     pin, and a DAC loading it is why the prototype needs BOOT held to flash.
     Lift the jumper and the board flashes normally.
@@ -121,6 +127,10 @@ PARTS = {
            "Battery divider, low side"),
     "R9": ("Device", "R", "Resistor_SMD:R_0805_2012Metric", "10k",
            "XSMT pull-up: releases the DAC soft-mute"),
+    "R10": ("Device", "R", "Resistor_SMD:R_0805_2012Metric", "10k",
+            "Q1 base resistor, from RTS"),
+    "R11": ("Device", "R", "Resistor_SMD:R_0805_2012Metric", "10k",
+            "Q2 base resistor, from DTR"),
 
     "C1":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "100n", "U1 VDD"),
     "C2":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "10u", "U1 bulk"),
@@ -129,10 +139,10 @@ PARTS = {
     "C5":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "100n", "U2 AVDD"),
     "C6":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "10u", "U2 AVDD bulk"),
     "C7":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "100n", "U2 CPVDD"),
-    "C8":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "1u", "Charge pump flying cap"),
-    "C9":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "1u", "VNEG reservoir"),
+    "C8":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "2u2", "Charge pump flying cap"),
+    "C9":  ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "2u2", "VNEG reservoir"),
     "C10": ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "100n", "U2 internal LDO"),
-    "C11": ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "1u", "U3 input"),
+    "C11": ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "4u7", "U3 input, datasheet minimum"),
     "C12": ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "4u7", "U3 output"),
     "C13": ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "1u", "U4 input"),
     "C14": ("Device", "C", "Capacitor_SMD:C_0805_2012Metric", "10u", "U4 output"),
@@ -170,19 +180,19 @@ NETS = {
     ],
     "VBAT": [
         ("U3", "3"), ("J4", "1"), ("C12", "1"),
-        ("U4", "1"), ("C13", "1"),
-        ("U5", "1"), ("C15", "1"),
+        ("U4", "1"), ("U4", "3"), ("C13", "1"),
+        ("U5", "1"), ("U5", "3"), ("C15", "1"),
         ("R7", "1"),
     ],
     "+3V3": [                      # digital rail
-        ("U4", "5"), ("U4", "3"), ("C14", "1"),
+        ("U4", "5"), ("C14", "1"),
         ("U1", "2"), ("C1", "1"), ("C2", "1"),
         ("U2", "20"), ("C4", "1"),
         ("R1", "1"), ("R2", "1"), ("R9", "1"),
         ("J3", "2"), ("J5", "2"),
     ],
     "+3V3A": [                     # analogue rail, DAC only
-        ("U5", "5"), ("U5", "3"), ("C16", "1"),
+        ("U5", "5"), ("C16", "1"),
         ("U2", "8"), ("C5", "1"), ("C6", "1"),
         ("U2", "1"), ("C7", "1"),
     ],
@@ -195,10 +205,13 @@ NETS = {
     "RXD0": [("U1", "34"), ("J5", "3")],
     "TXD0": [("U1", "35"), ("J5", "4")],
 
-    # Q1 base = RTS, emitter = DTR; Q2 base = DTR, emitter = RTS. The
+    # Q1 base = RTS (through R10), emitter = DTR; Q2 base = DTR (through R11),
+    # emitter = RTS. The
     # cross-coupling is the whole trick -- see AUTO_RESET_TRUTH_TABLE.
-    "DTR": [("J5", "5"), ("Q1", "2"), ("Q2", "1")],
-    "RTS": [("J5", "6"), ("Q2", "2"), ("Q1", "1")],
+    "DTR": [("J5", "5"), ("Q1", "2"), ("R11", "1")],
+    "RTS": [("J5", "6"), ("Q2", "2"), ("R10", "1")],
+    "Q1_BASE": [("R10", "2"), ("Q1", "1")],
+    "Q2_BASE": [("R11", "2"), ("Q2", "1")],
 
     "I2S_BCK": [("U1", "26"), ("U2", "13")],
     "I2S_LRCK": [("U1", "23"), ("U2", "15")],
@@ -277,18 +290,16 @@ DECOUPLING = {
 }
 
 BOARD = {
-    "name": "BlueAudio Puck carrier, rev A",
-    # 60 x 55 leaves room to place every part on the front. Moving the
-    # passives to the back would shrink it considerably, but a single-sided
-    # assembly is far easier to hand-build, and this is revision A.
-    "width_mm": 60.0,
-    # 64 rather than 55: the three user buttons need a row of their own along
-    # the bottom, and the old bottom edge was already taken by the OLED and
-    # programming headers. Hand placement would reclaim most of this -- the
-    # extra 9 mm buys a row that is mostly air.
-    "height_mm": 64.0,
-    "corner_radius_mm": 6.0,
-    "mounting_hole_dia_mm": 2.2,
+    "name": "BlueAudio Puck",
+    "revision": "A2",
+    "date": "2026-12-23",
+    # Every part still sits on the front, so one side needs soldering.
+    "width_mm": 50.0,
+    "height_mm": 50.0,
+    # The mounting holes share their centres with the corner arcs, which keeps
+    # an even band of board around each screw.
+    "corner_radius_mm": 4.0,
+    "mounting_hole_dia_mm": 2.2,       # M2
     "mounting_inset_mm": 4.0,
 }
 
@@ -316,6 +327,10 @@ def auto_reset_truth_table():
     1=B, 2=E, 3=C.
     """
     mapping = pin_to_net()
+    # A base sees its control line through a series resistor; follow it back.
+    through = {}
+    for res in ("R10", "R11"):
+        through[mapping[(res, "2")]] = mapping[(res, "1")]
     rows = []
 
     for dtr in (0, 1):
@@ -323,7 +338,7 @@ def auto_reset_truth_table():
             levels = {"DTR": dtr, "RTS": rts}
             state = {}
             for q, driven in (("Q1", "EN"), ("Q2", "IO0")):
-                base = mapping[(q, "1")]
+                base = through[mapping[(q, "1")]]
                 emitter = mapping[(q, "2")]
                 collector = mapping[(q, "3")]
                 if collector != driven:
@@ -368,6 +383,12 @@ def check():
     if sorted(auto_reset_truth_table()) != sorted(AUTO_RESET_EXPECTED):
         problems.append("auto-reset truth table is wrong: %s"
                         % (auto_reset_truth_table(),))
+
+    # An enable fed from the regulator's own output can never start it.
+    for reg in ("U4", "U5"):
+        if mapping[(reg, "3")] != mapping[(reg, "1")]:
+            problems.append("%s enable is on %s, not on its input %s"
+                            % (reg, mapping[(reg, "3")], mapping[(reg, "1")]))
 
     for cap, (ic, pin) in DECOUPLING.items():
         if cap not in PARTS or ic not in PARTS:

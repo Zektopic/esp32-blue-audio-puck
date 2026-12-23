@@ -15,7 +15,24 @@ import io
 import os
 import re
 
-KICAD_SHARE = r"C:\Users\manup\AppData\Local\Programs\KiCad\10.0\share\kicad"
+def _find_share():
+    """KiCad's share directory: $KICAD_SHARE if set, else the usual places."""
+    candidates = [
+        os.environ.get("KICAD_SHARE", ""),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "Programs", "KiCad", "10.0", "share", "kicad"),
+        r"C:\Program Files\KiCad\10.0\share\kicad",
+        "/usr/share/kicad",
+        "/Applications/KiCad/KiCad.app/Contents/SharedSupport",
+    ]
+    for path in candidates:
+        if path and os.path.isdir(os.path.join(path, "symbols")):
+            return path
+    raise SystemExit("KiCad libraries not found; set KICAD_SHARE to the folder "
+                     "that holds symbols/ and footprints/")
+
+
+KICAD_SHARE = _find_share()
 SYMBOL_DIR = os.path.join(KICAD_SHARE, "symbols")
 
 _lib_cache = {}
