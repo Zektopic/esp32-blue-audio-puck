@@ -104,7 +104,7 @@ python check.py board.step ../blueaudio-puck.kicad_pcb
 the headphone jack have no model in KiCad's library, so `check.py` adds them:
 the jack from its data sheet, USB-C from its footprint and a 3.3 mm height.
 
-Results on the rev A2 board (draft layout, still being routed):
+Results on the rev A2 board, as routed on `hw/compact-rounded-layout`:
 
 | Check | Result |
 | --- | --- |
@@ -112,6 +112,7 @@ Results on the rev A2 board (draft layout, still being routed):
 | Case parts overlapping | none, 36 pairs |
 | Case against board, screen, cell, connectors | none overlap; smallest running gap 0.10 mm, cap to switch |
 | Everything else | 0.20 mm or more |
+| Antenna plug under the screen | 0.7 mm left with the tallest U.FL plug (2.5 mm) and 1.5 mm of parts behind the screen |
 | Button travel | 0.40 mm at the switch, which needs 0.30 mm |
 | Going together | each step drops in from above without catching |
 | Walls | outer 2.0 mm, thinnest 0.8 mm (round the screw heads) |

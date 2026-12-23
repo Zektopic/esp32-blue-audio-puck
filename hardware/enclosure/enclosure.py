@@ -39,7 +39,7 @@ BUTTONS = {                # name: (x on the bottom edge, icon)
 }
 PINHOLES = {"RST": 13.0, "BOOT": 37.0}                # x on the top edge
 
-USB_Y, USB_Z = 32.0, 1.65                             # J1, left edge
+USB_Y, USB_Z = 31.95, 1.65                            # J1, left edge
 JACK_Y, JACK_Z = 35.0, 3.0                            # J2, right edge
 LED = (4.4, 39.6)                                     # D1
 LED_TOP = 1.1

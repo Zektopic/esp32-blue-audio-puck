@@ -61,8 +61,9 @@ def bought_parts():
             .edges("|Y").fillet(1.5).translate((0, 0, E.FLOOR + E.CELL_T / 2)))
     ant = E.box(25 - E.ANT_L / 2, 25 + E.ANT_L / 2, 41.8, 41.8 + E.ANT_W,
                 E.Z_CEIL - E.Z0 + 0.2, E.Z_CEIL - E.Z0 + 0.4)
+    # U.FL plug: 0.8 mm module board plus 2.5 mm, the tallest mated height.
     ufl = E.box(29.1, 32.1, 6.4, 9.4, 0.8, 3.3)
-    jst = E.box(0.7, 6.5, 14.85, 17.0, 0.4, 4.6)
+    jst = E.box(0.7, 6.5, 15.45, 17.6, 0.4, 4.6)
     board = E.slab(E.BOARD_W, E.BOARD_H, E.BOARD_R, E.Z_PCB, E.Z0)
     x0, x1, y0, y1 = E.NOTCH
     board = board.cut(E.box(x0 - 1, x1, y0, y1, -5, 1))
@@ -216,6 +217,19 @@ def check_fit(parts, inside):
     print("        everything else is at least 0.50 mm clear (%d pairs)" % len(rows))
 
 
+def check_under_screen(inside):
+    """The screen covers the ESP32 module and its antenna socket."""
+    print("Under the screen")
+    for name in ("antenna plug", "U1"):
+        if name in inside:
+            shape = inside[name]
+            shape = shape if isinstance(shape, cq.Shape) else shape.val()
+            top = shape.BoundingBox().zmax - E.Z0
+            free = E.OLED_STANDOFF - 1.5 - top
+            report(free >= 0.5, "%s is %.2f mm high; %.2f mm left below the screen's own parts, "
+                   "%.2f mm elsewhere" % (name, top, free, E.OLED_STANDOFF - top))
+
+
 def check_buttons(parts, inside):
     print("Buttons")
     body, lid, board = parts["body"], parts["lid"], inside["board"]
@@ -318,6 +332,7 @@ def main():
     check_solids(parts)
     check_overlap(parts)
     check_fit(parts, inside)
+    check_under_screen(inside)
     check_buttons(parts, inside)
     check_assembly(parts, inside)
     check_print(parts)
