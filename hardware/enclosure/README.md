@@ -10,6 +10,7 @@ outside, three buttons that press, and room for a Li-po cell under the board.
 | [`enclosure.py`](enclosure.py) | The model (CadQuery). Every size is a named number at the top |
 | [`stl/`](stl/) | One file per part, already lying the way it should print |
 | [`step/`](step/) | The same parts as STEP, plus `assembly.step` with all of them in place |
+| [`freecad/puck-case.FCStd`](freecad/puck-case.FCStd) | FreeCAD project with every part in place round the board |
 | [`check.py`](check.py) | Checks fit, button travel, walls and overhangs |
 | [`render.py`](render.py) | Draws [`preview/`](preview/) |
 
@@ -91,6 +92,14 @@ Each cap slides straight in through the wall and pushes its side switch.
 
 RESET and BOOT have no caps. They are 1.8 mm holes in the back wall for a
 straightened paper clip.
+
+## FreeCAD
+
+![The case in FreeCAD](preview/freecad.png)
+
+The case and the board are separate, coloured parts in it. They are plain solids without a history of steps, so you can measure, cut and add to them, but not change a number and rebuild. For that, use the script. The USB-C socket, headphone jack, screen, cell and antenna are blocks drawn from their data sheets, because KiCad has no models of them.
+
+Checked in FreeCAD 1.1.3, apart from the script's own checks: every part is one closed solid, no part of the case touches the board, the screw holes line up, and a full-size USB-C plug and a 10 mm headphone plug go in. FreeCAD and CadQuery use the same geometry engine, so this does not replace a test print. Nothing has been printed yet. The USB-C opening leaves only 0.03 mm round the largest plug the standard allows, so try yours on the printed body.
 
 ## Checks
 
